@@ -458,7 +458,9 @@
     'mat-icon[data-mat-icon-name="stop_circle"]'
   ];
   const INPUT_SELECTOR = 'rich-textarea, .ql-editor, [contenteditable="true"], textarea';
-  const THOUGHT_SELECTOR = 'model-thoughts, .thoughts-container, .thoughts-content, [data-test-id*="thought"], [class*="thoughts-"], [class*="-thoughts"]';
+  // Chỉ dùng selector chính xác cho khối suy nghĩ, tuyệt đối không dùng [class*="thought"]
+  // vì các thẻ bao ngoài câu trả lời (như .response-container-with-thoughts) cũng chứa từ này!
+  const THOUGHT_SELECTOR = 'model-thoughts, .thoughts-container, .thoughts-content, .thoughts-wrapper, thinking-panel, thought-view, [data-test-id="model-thoughts"], [data-test-id="thoughts-container"]';
 
   function isVisible(el) {
     return !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
@@ -485,7 +487,6 @@
         if (isVisible(btn) && nearInput(btn)) return true;
       }
     }
-    // Kiểm tra thêm icon ligature (Material Symbols) trong nút cạnh ô nhập
     const icons = document.querySelectorAll('button mat-icon, button .google-symbols, button .material-symbols-outlined');
     for (const icon of icons) {
       const txt = (icon.textContent || '').trim().toLowerCase();
@@ -498,46 +499,63 @@
 
   function getLastResponse() {
     const list = document.querySelectorAll('model-response, [data-message-author-role="model"], [data-message-author="model"]');
-    if (list.length) return list[list.length - 1];
-    const containers = document.querySelectorAll('.response-container, .model-response-text');
-    return containers.length ? containers[containers.length - 1] : null;
+    const resp = list.length ? list[list.length - 1] : null;
+    if (!resp) return null;
+    // Nếu câu hỏi mới nhất (<user-query>) nằm SAU model-response cuối cùng trong DOM,
+    // nghĩa là lượt mới chưa tạo model-response -> không lấy model-response của lượt cũ!
+    const queries = document.querySelectorAll('user-query, .user-query-container');
+    const lastQuery = queries.length ? queries[queries.length - 1] : null;
+    if (lastQuery && resp.compareDocumentPosition && (resp.compareDocumentPosition(lastQuery) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      return null;
+    }
+    return resp;
   }
 
-  // Độ dài phần chữ trả lời thực tế (bỏ qua phần "suy nghĩ" model-thoughts)
+  // Độ dài phần chữ trả lời thực tế (bỏ qua phần "suy nghĩ" model-thoughts và header/logo)
   function answerLength(resp) {
     if (!resp) return 0;
-    const candidates = Array.from(
-      resp.querySelectorAll('message-content, .model-response-text, .markdown-main-panel, .markdown, .response-content, .response-container-content, code-block')
+    // Chỉ lấy nội dung bên trong .markdown hoặc message-content (không lấy .response-container-content
+    // hay resp.textContent vì sẽ đếm nhầm tiêu đề "Đang suy nghĩ..." / "2.5 Flash" lúc mới gửi)
+    let candidates = Array.from(
+      resp.querySelectorAll('.markdown-main-panel, .markdown')
     ).filter((el) => !el.closest(THOUGHT_SELECTOR));
+
+    if (!candidates.length) {
+      candidates = Array.from(
+        resp.querySelectorAll('message-content, code-block')
+      ).filter((el) => !el.closest(THOUGHT_SELECTOR));
+    }
 
     // Chỉ lấy các node cấp cao nhất để không cộng trùng lặp cha + con
     const topNodes = candidates.filter((el) => !candidates.some((other) => other !== el && other.contains(el)));
 
     let len = 0;
-    if (topNodes.length) {
-      topNodes.forEach((n) => {
-        let sub = (n.textContent || '').trim().length;
-        n.querySelectorAll(THOUGHT_SELECTOR).forEach((t) => {
-          sub -= (t.textContent || '').trim().length;
-        });
-        len += Math.max(0, sub);
-      });
-    } else {
-      // Dự phòng nếu Gemini đổi cấu trúc thẻ bên trong model-response
-      let sub = (resp.textContent || '').trim().length;
-      resp.querySelectorAll(THOUGHT_SELECTOR + ', button, mat-icon, svg, [aria-hidden="true"]').forEach((t) => {
+    topNodes.forEach((n) => {
+      let sub = (n.textContent || '').trim().length;
+      const thoughts = Array.from(n.querySelectorAll(THOUGHT_SELECTOR));
+      const topThoughts = thoughts.filter((t) => !thoughts.some((o) => o !== t && o.contains(t)));
+      topThoughts.forEach((t) => {
         sub -= (t.textContent || '').trim().length;
       });
-      len = Math.max(0, sub);
-    }
+      len += Math.max(0, sub);
+    });
 
-    // Ảnh / media / canvas trong câu trả lời cũng tính là đang/đã viết
+    // Ảnh / media được tạo trong câu trả lời (chỉ tính generated-image/single-image hoặc img bên trong .markdown,
+    // tuyệt đối không quét img trên toàn bộ model-response vì sẽ dính icon/logo Gemini lúc bắt đầu nghĩ!)
     if (len <= 0) {
-      const media = resp.querySelectorAll('img, generated-image, single-image, canvas-panel, immersive-editor');
-      for (const m of media) {
-        if (!m.closest(THOUGHT_SELECTOR) && !m.closest('.avatar, [class*="avatar"], [class*="icon"]')) {
+      const genMedia = resp.querySelectorAll('generated-image, single-image, canvas-panel, immersive-editor');
+      for (const m of genMedia) {
+        if (!m.closest(THOUGHT_SELECTOR)) {
           len = 1;
           break;
+        }
+      }
+      if (len <= 0) {
+        for (const n of topNodes) {
+          if (n.querySelector('img')) {
+            len = 1;
+            break;
+          }
         }
       }
     }
@@ -559,15 +577,33 @@
   let submitPending = 0;       // thời điểm gửi câu hỏi (0 = không chờ)
   let lastBusyAt = -Infinity;
 
-  function startEpisode() {
+  function startEpisode(submitted = false) {
     const resp = getLastResponse();
-    episode = { baseResp: resp, baseLen: answerLength(resp), sawStop: false, wrote: false, submitted: false };
+    const len = answerLength(resp);
+    episode = {
+      baseResp: resp,
+      baseLen: len,
+      sawStop: false,
+      wrote: false,
+      submitted: !!submitted
+    };
+    lastResp = resp;
+    lastLen = len;
+    lastGrowAt = -Infinity;
+    writeStartedAt = -Infinity;
   }
 
   function markSubmit() {
-    submitPending = performance.now();
-    startEpisode();
-    episode.submitted = true;
+    const now = performance.now();
+    if (episode && episode.submitted && !episode.wrote && (now - submitPending < 500)) {
+      submitPending = now;
+      lastBusyAt = now;
+      setState('think');
+      return;
+    }
+    submitPending = now;
+    lastBusyAt = now;
+    startEpisode(true);
     setState('think');
   }
 
@@ -577,8 +613,6 @@
 
     if (location.href !== lastUrl) {
       lastUrl = location.href;
-      // Chỉ reset khi chuyển sang cuộc trò chuyện khác lúc đang rảnh.
-      // Nếu đang gửi câu hỏi ở chat mới (/app -> /app/<id>) thì giữ nguyên episode!
       if (!submitPending && !episode && !stop) {
         navAt = now;
         lastResp = null;
@@ -590,26 +624,28 @@
     const resp = getLastResponse();
     const len = answerLength(resp);
     const inNavCooldown = !submitPending && !episode && !stop && (now - navAt < 1800);
+    const isOldTurnResp = !!(episode && resp && resp === episode.baseResp && episode.baseLen > 0);
 
-    if (!inNavCooldown && resp) {
+    if (!inNavCooldown && resp && !isOldTurnResp) {
       if (resp === lastResp && len > lastLen) {
         lastGrowAt = now;
       } else if (resp !== lastResp && episode && resp !== episode.baseResp && len > 0) {
-        // Phản hồi mới vừa xuất hiện và đã có sẵn chữ trả lời
         lastGrowAt = now;
       }
     }
     lastResp = resp;
     lastLen = len;
 
-    const growing = now - lastGrowAt < GROW_WINDOW;
-    const hasNewText = len > 0 && (growing || !!(episode && (resp !== episode.baseResp || len > episode.baseLen)));
+    const growing = !isOldTurnResp && (now - lastGrowAt < GROW_WINDOW);
+    const hasNewText =
+      !isOldTurnResp &&
+      len > 0 &&
+      (growing || !!(episode && (resp !== episode.baseResp || len > episode.baseLen)));
 
     if (submitPending) {
       const elapsed = now - submitPending;
       if (elapsed > SUBMIT_TIMEOUT) submitPending = 0;
       else if (episode && (episode.sawStop || episode.wrote) && !stop && !growing) submitPending = 0;
-      // Không thấy nút Stop và cũng không có câu trả lời mới -> gửi không thành công
       else if (elapsed > 10000 && episode && !episode.sawStop && !hasNewText && resp === episode.baseResp) submitPending = 0;
     }
 
@@ -617,7 +653,7 @@
     const busy = stop || growing || !!submitPending || !!writeHold;
 
     if (busy) {
-      if (!episode) startEpisode();
+      if (!episode) startEpisode(false);
       if (stop) episode.sawStop = true;
       lastBusyAt = now;
       const writing = hasNewText || (episode && episode.wrote);
@@ -626,13 +662,12 @@
           episode.wrote = true;
           writeStartedAt = now;
         }
-        if (growing) submitPending = 0;
+        if (growing && len > 0) submitPending = 0;
         setState('write');
       } else {
         setState('think');
       }
     } else if (now - lastBusyAt > IDLE_GRACE) {
-      // Vừa trả lời xong -> impress.gif (tự về idle khi phát xong)
       const finished = episode && (episode.sawStop || episode.wrote);
       episode = null;
       if (finished) setState('impress');
@@ -640,26 +675,46 @@
     }
   }
 
-  // Bắt sự kiện gửi câu hỏi (Enter hoặc bấm nút gửi) để chuyển sang "think" ngay lập tức
-  document.addEventListener('keydown', (e) => {
+  // Bắt sự kiện gửi câu hỏi (Enter hoặc bấm nút gửi) đồng bộ ở capture phase để chuyển sang "think" ngay lập tức
+  // trước khi Gemini chèn model-response mới hoặc chỉnh sửa DOM
+  function onKeyDown(e) {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
     const input = e.target && e.target.closest && e.target.closest(INPUT_SELECTOR);
     if (!input || host.contains(input)) return;
-    if (!(input.textContent || '').trim()) return;
-    setTimeout(markSubmit, 0);
-  }, true);
+    if (!(input.textContent || input.value || '').trim()) return;
+    markSubmit();
+  }
 
-  document.addEventListener('click', (e) => {
-    const btn = e.target && e.target.closest && e.target.closest('button');
-    if (!btn) return;
-    if (btn.classList.contains('stop')) return;
-    const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+  function hasSendLigature(btn) {
+    if (!btn || !btn.querySelectorAll) return false;
+    const icons = btn.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined');
+    for (const ic of icons) {
+      const t = (ic.textContent || '').trim().toLowerCase();
+      if (t === 'send' || t === 'arrow_upward' || t === 'north') return true;
+    }
+    return false;
+  }
+
+  function onClick(e) {
+    const btn = e.target && e.target.closest && e.target.closest('button, [role="button"]');
+    if (!btn || host.contains(btn)) return;
+    if (btn.classList && btn.classList.contains('stop')) return;
+    const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
+    const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
     const isSend =
-      btn.classList.contains('send-button') ||
-      label.includes('send') || label.includes('gửi') ||
-      !!btn.querySelector('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"]');
-    if (isSend && !/stop|dừng/.test(label) && nearInput(btn)) setTimeout(markSubmit, 0);
-  }, true);
+      (btn.classList && btn.classList.contains('send-button')) ||
+      !!(btn.closest && btn.closest('.send-button-container')) ||
+      testId.includes('send') ||
+      label.includes('send') || label.includes('gửi') || label.includes('submit') ||
+      !!(btn.querySelector && btn.querySelector('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], .send-icon')) ||
+      hasSendLigature(btn);
+    if (isSend && !/stop|dừng|hủy|cancel/.test(label) && nearInput(btn)) markSubmit();
+  }
+
+  window.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('click', onClick, true);
+  document.addEventListener('click', onClick, true);
 
   /* ==========================================================================
      5. SETTINGS & INIT
@@ -707,6 +762,7 @@
         const t = m.target;
         const el = t && (t.nodeType === 1 ? t : t.parentElement);
         if (el && !host.contains(el)) {
+          if (el.closest && el.closest(INPUT_SELECTOR)) continue;
           scheduleEvaluate();
           break;
         }
