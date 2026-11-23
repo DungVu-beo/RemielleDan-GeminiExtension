@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Remielle - Gemini Companion",
   "short_name": "Remielle",
-  "version": "1.0.0",
-  "description": "Thêm nhân vật Remielle (GIF) vào Gemini web: kiss bên trái, nhân vật bên phải đổi hoạt ảnh theo trạng thái Gemini (rảnh / suy nghĩ / đang viết).",
+  "version": "1.2.0",
+  "description": "Thêm nhân vật Remielle (GIF) vào Gemini web: kiss bên trái, nhân vật bên phải đổi hoạt ảnh theo trạng thái Gemini (rảnh / suy nghĩ / đang viết / vừa trả lời xong), kèm hiệu ứng jelly & khóa vị trí.",
   "permissions": [
     "storage"
   ],

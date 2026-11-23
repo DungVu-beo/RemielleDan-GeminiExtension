@@ -43,6 +43,24 @@
   };
 
   let settings = { ...DEFAULTS };
+  let destroyed = false;
+  let pollTimer = null;
+  let obs = null;
+  let gifsPreloaded = false;
+  let previewUntil = 0;
+  let previewTimer = null;
+
+  function isContextAlive() {
+    try {
+      return !destroyed && !!chrome.runtime && !!chrome.runtime.id;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isMascotActive() {
+    return !!(settings.enabled && settings.showMascot);
+  }
 
   /* ==========================================================================
      1. GIF DURATION PARSER (để leisure1/leisure2 chạy hết 1 vòng rồi mới đổi)
@@ -172,7 +190,7 @@
       height: 100%;
       object-fit: contain;
       opacity: 0;
-      transition: opacity 0.18s ease;
+      transition: opacity 0.1s ease;
     }
     .mascot .layer.show { opacity: 1; }
   `;
@@ -263,12 +281,19 @@
     mascotEl.title = 'Remielle' + hint;
     placeSprite(kissEl);
     placeSprite(mascotEl);
+    if (!isMascotActive()) {
+      pauseAnimations();
+    } else {
+      preloadGifs();
+      resumeAnimations();
+    }
   }
 
-  window.addEventListener('resize', () => {
+  function onResize() {
     placeSprite(kissEl);
     placeSprite(mascotEl);
-  });
+  }
+  window.addEventListener('resize', onResize);
 
   /* ---------- Kéo thả ---------- */
   function makeDraggable(el, key) {
@@ -379,7 +404,7 @@
 
     let done = false;
     const commit = () => {
-      if (done || token !== showToken) return;
+      if (done || token !== showToken || destroyed) return;
       done = true;
       back.onload = null;
       back.classList.add('show');
@@ -408,10 +433,11 @@
     const durationP = getDuration(key);
     showGif(key, () => {
       durationP.then((ms) => {
-        if (token !== stateToken) return;
+        if (token !== stateToken || !isContextAlive() || !isMascotActive() || document.hidden) return;
         clearTimeout(stateTimer);
         stateTimer = setTimeout(() => {
-          if (token === stateToken) next();
+          stateTimer = null;
+          if (token === stateToken && isContextAlive()) next();
         }, ms * loops);
       });
     });
@@ -427,10 +453,28 @@
     currentState = state;
     stateToken++;
     clearTimeout(stateTimer);
+    stateTimer = null;
     mascotEl.dataset.state = state;
     if (state === 'idle') playNextLeisure();
     else if (state === 'impress') playThen('impress', IMPRESS_LOOPS, () => setState('idle'));
     else showGif(state); // 'think' | 'write' -> lặp liên tục
+  }
+
+  function pauseAnimations() {
+    clearTimeout(stateTimer);
+    stateTimer = null;
+  }
+
+  function resumeAnimations() {
+    if (!isMascotActive() || document.hidden) return;
+    const prevState = currentState;
+    if (currentState === 'impress' && !stateTimer) {
+      currentState = null;
+    }
+    evaluate();
+    if (prevState === 'idle' && currentState === 'idle' && !stateTimer) {
+      playNextLeisure();
+    }
   }
 
   /* ==========================================================================
@@ -460,7 +504,7 @@
   const INPUT_SELECTOR = 'rich-textarea, .ql-editor, [contenteditable="true"], textarea';
   // Chỉ dùng selector chính xác cho khối suy nghĩ, tuyệt đối không dùng [class*="thought"]
   // vì các thẻ bao ngoài câu trả lời (như .response-container-with-thoughts) cũng chứa từ này!
-  const THOUGHT_SELECTOR = 'model-thoughts, .thoughts-container, .thoughts-content, .thoughts-wrapper, thinking-panel, thought-view, [data-test-id="model-thoughts"], [data-test-id="thoughts-container"]';
+  const THOUGHT_SELECTOR = 'model-thoughts, .thoughts-container, .thoughts-content, .thoughts-wrapper, .thoughts-panel, .thoughts-expansion-panel, .thoughts-header, thinking-panel, thought-view, [data-test-id="model-thoughts"], [data-test-id="thoughts-container"], [data-test-id="thoughts-content"]';
 
   function isVisible(el) {
     return !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
@@ -552,49 +596,89 @@
       }
       if (len <= 0) {
         for (const n of topNodes) {
-          if (n.querySelector('img')) {
-            len = 1;
-            break;
+          const imgs = n.querySelectorAll('img');
+          for (const img of imgs) {
+            if (!img.closest('.avatar, bard-avatar, [class*="avatar"], [class*="icon"]')) {
+              len = 1;
+              break;
+            }
           }
+          if (len > 0) break;
         }
       }
     }
     return Math.max(0, len);
   }
 
-  const GROW_WINDOW = 1600;   // chữ tăng trong 1.6s gần nhất -> đang viết
-  const MIN_WRITE_MS = 1400;  // giữ write.gif tối thiểu 1.4s để câu trả lời ngắn không bị lướt mất
-  const IDLE_GRACE = 900;     // chờ thêm trước khi kết thúc (tránh nháy)
+  const GROW_WINDOW = 1600;     // chữ tăng trong 1.6s gần nhất -> vẫn đang viết
+  const STREAM_WINDOW = 2500;   // cửa sổ xét "chữ tăng liên tục"
+  const STREAM_MIN_EVENTS = 3;  // cần ít nhất 3 lần tăng chữ...
+  const STREAM_MIN_SPAN = 500;  // ...trải dài >= 0.5s mới coi là Gemini đang stream (khi không có nút Stop/gửi)
+  const MIN_WRITE_MS = 1400;    // giữ write.gif tối thiểu 1.4s để câu trả lời ngắn không bị lướt mất
+  const IDLE_GRACE = 900;       // chờ thêm trước khi kết thúc (tránh nháy)
+  const POST_FINISH_COOLDOWN = 4000; // sau khi trả lời xong, bỏ qua thay đổi DOM lặt vặt (nguồn, highlight code...)
+  const NAV_COOLDOWN = 3000;    // sau khi chuyển cuộc trò chuyện, bỏ qua lúc Gemini render nội dung cũ
   const SUBMIT_TIMEOUT = 60000;
+
+  function getChatId(href) {
+    try {
+      const parts = new URL(href, location.origin).pathname.split('/').filter(Boolean);
+      // /app/<chatId> or /u/<n>/app/<chatId>
+      const appIdx = parts.indexOf('app');
+      if (appIdx !== -1) return parts[appIdx + 1] || null;
+      // /gem/<gemId>/<chatId>
+      const gemIdx = parts.indexOf('gem');
+      if (gemIdx !== -1) return parts[gemIdx + 2] || null;
+    } catch (_) {}
+    return null;
+  }
 
   let lastResp = null;
   let lastLen = 0;
   let lastGrowAt = -Infinity;
+  let growTimes = [];          // thời điểm các lần chữ tăng gần đây (cùng một model-response)
   let writeStartedAt = -Infinity;
   let navAt = performance.now();
+  let finishedAt = -Infinity;
   let lastUrl = location.href;
-  let episode = null;          // {baseResp, baseLen, sawStop, wrote, submitted}
+  let lastChatId = getChatId(location.href);
+  let episode = null;          // {baseResp, baseLen, sawStop, wrote, submitted, cancelled}
   let submitPending = 0;       // thời điểm gửi câu hỏi (0 = không chờ)
   let lastBusyAt = -Infinity;
 
-  function startEpisode(submitted = false) {
+  function resetGrowth() {
+    lastGrowAt = -Infinity;
+    growTimes = [];
+  }
+
+  function startEpisode(submitted = false, inferred = false) {
     const resp = getLastResponse();
     const len = answerLength(resp);
     episode = {
-      baseResp: resp,
-      baseLen: len,
+      // Episode suy ra từ việc chữ đang stream: chính resp hiện tại là câu trả lời mới
+      baseResp: inferred ? null : resp,
+      baseLen: inferred ? 0 : len,
+      minLen: inferred ? 0 : len, // độ dài nhỏ nhất của baseResp từ lúc bắt đầu (phát hiện Regenerate xoá chữ cũ)
+      sameRespGrows: 0,           // số lần chữ tăng trên chính baseResp trong lúc có nút Stop
       sawStop: false,
       wrote: false,
-      submitted: !!submitted
+      submitted: !!submitted,
+      cancelled: false
     };
-    lastResp = resp;
-    lastLen = len;
-    lastGrowAt = -Infinity;
+    if (!inferred) {
+      lastResp = resp;
+      lastLen = len;
+      resetGrowth();
+    }
     writeStartedAt = -Infinity;
   }
 
   function markSubmit() {
+    if (!isMascotActive()) return;
     const now = performance.now();
+    previewUntil = 0;
+    clearTimeout(previewTimer);
+    previewTimer = null;
     if (episode && episode.submitted && !episode.wrote && (now - submitPending < 500)) {
       submitPending = now;
       lastBusyAt = now;
@@ -603,73 +687,135 @@
     }
     submitPending = now;
     lastBusyAt = now;
+    finishedAt = -Infinity;
     startEpisode(true);
     setState('think');
   }
 
   function evaluate() {
+    if (!isContextAlive()) { teardown(); return; }
+    if (!isMascotActive() || document.hidden) return;
+
     const now = performance.now();
-    const stop = isStopVisible();
 
     if (location.href !== lastUrl) {
+      const nextChatId = getChatId(location.href);
+      const switchedAway = lastChatId !== null && nextChatId !== lastChatId;
+      const stopNow = isStopVisible();
       lastUrl = location.href;
-      if (!submitPending && !episode && !stop) {
+      lastChatId = nextChatId;
+      if (switchedAway || (!submitPending && !episode && !stopNow)) {
         navAt = now;
         lastResp = null;
         lastLen = 0;
-        lastGrowAt = -Infinity;
+        resetGrowth();
+        if (switchedAway) {
+          episode = null;
+          submitPending = 0;
+          previewUntil = 0;
+          clearTimeout(previewTimer);
+          previewTimer = null;
+          if (currentState !== 'idle') setState('idle');
+        }
       }
     }
 
+    if (now < previewUntil) return;
+
+    const stop = isStopVisible();
     const resp = getLastResponse();
     const len = answerLength(resp);
-    const inNavCooldown = !submitPending && !episode && !stop && (now - navAt < 1800);
-    const isOldTurnResp = !!(episode && resp && resp === episode.baseResp && episode.baseLen > 0);
+    const hasEvidence = stop || !!submitPending; // bằng chứng chắc chắn Gemini đang xử lý
+    const ignoreNoise = !hasEvidence && !episode &&
+      (now - navAt < NAV_COOLDOWN || now - finishedAt < POST_FINISH_COOLDOWN);
 
-    if (!inNavCooldown && resp && !isOldTurnResp) {
-      if (resp === lastResp && len > lastLen) {
+    // Ghi nhận chữ tăng (chỉ khi cùng một model-response)
+    if (resp && resp === lastResp && len > lastLen && !ignoreNoise) {
+      lastGrowAt = now;
+      growTimes.push(now);
+    } else if (resp !== lastResp) {
+      growTimes = [];
+      // model-response mới xuất hiện trong lúc đang xử lý và đã có chữ
+      if (resp && len > 0 && episode && resp !== episode.baseResp && !ignoreNoise) {
         lastGrowAt = now;
-      } else if (resp !== lastResp && episode && resp !== episode.baseResp && len > 0) {
-        lastGrowAt = now;
+        growTimes.push(now);
       }
     }
+    growTimes = growTimes.filter((t) => now - t < STREAM_WINDOW);
     lastResp = resp;
     lastLen = len;
 
-    const growing = !isOldTurnResp && (now - lastGrowAt < GROW_WINDOW);
-    const hasNewText =
-      !isOldTurnResp &&
-      len > 0 &&
-      (growing || !!(episode && (resp !== episode.baseResp || len > episode.baseLen)));
+    const growingRecent = now - lastGrowAt < GROW_WINDOW;
+    // "Đang stream": chữ tăng liên tục nhiều lần, không phải 1-2 lần render lặt vặt
+    const streaming = growTimes.length >= STREAM_MIN_EVENTS &&
+      (growTimes[growTimes.length - 1] - growTimes[0]) >= STREAM_MIN_SPAN;
+
+    // Không có nút Stop / không vừa gửi -> chỉ coi là đang viết khi chữ stream liên tục
+    if (!episode && !hasEvidence && !streaming) {
+      if (now - lastBusyAt > IDLE_GRACE && currentState !== 'impress') setState('idle');
+      return;
+    }
+    if (!episode) startEpisode(!!submitPending, !hasEvidence && streaming);
+
+    if (episode.cancelled) {
+      if (!stop) {
+        episode = null;
+        resetGrowth();
+        finishedAt = now;
+        setState('idle');
+      }
+      return;
+    }
+
+    if (resp && resp === episode.baseResp) {
+      if (len < episode.minLen) episode.minLen = len;
+      if (stop && growingRecent && now === lastGrowAt) episode.sameRespGrows++;
+    }
+
+    // Có chữ trả lời mới thực sự hay không
+    let hasNewText = false;
+    if (len > 0) {
+      if (resp !== episode.baseResp) {
+        hasNewText = true; // model-response mới của lượt này -> bật write ngay chữ đầu tiên
+      } else if (hasEvidence) {
+        // Cùng model-response (Regenerate / sửa câu hỏi dùng lại phần tử):
+        // - chữ cũ đã bị xoá rồi mọc lại -> viết ngay
+        // - hoặc chữ tăng >= 2 lần khi đang có nút Stop
+        hasNewText = (episode.minLen < episode.baseLen && len > episode.minLen) ||
+          episode.sameRespGrows >= 2 || streaming;
+      } else {
+        hasNewText = streaming;
+      }
+    }
 
     if (submitPending) {
       const elapsed = now - submitPending;
       if (elapsed > SUBMIT_TIMEOUT) submitPending = 0;
-      else if (episode && (episode.sawStop || episode.wrote) && !stop && !growing) submitPending = 0;
-      else if (elapsed > 10000 && episode && !episode.sawStop && !hasNewText && resp === episode.baseResp) submitPending = 0;
+      else if ((episode.sawStop || episode.wrote) && !stop && !growingRecent) submitPending = 0;
+      else if (elapsed > 10000 && !episode.sawStop && !hasNewText && resp === episode.baseResp) submitPending = 0;
     }
 
-    const writeHold = episode && episode.wrote && (now - writeStartedAt < MIN_WRITE_MS);
-    const busy = stop || growing || !!submitPending || !!writeHold;
+    const writeHold = episode.wrote && (now - writeStartedAt < MIN_WRITE_MS);
+    const busy = stop || !!submitPending || streaming || (episode.wrote && growingRecent) || writeHold;
 
     if (busy) {
-      if (!episode) startEpisode(false);
       if (stop) episode.sawStop = true;
       lastBusyAt = now;
-      const writing = hasNewText || (episode && episode.wrote);
-      if (writing) {
+      if (hasNewText || episode.wrote) {
         if (!episode.wrote) {
           episode.wrote = true;
           writeStartedAt = now;
         }
-        if (growing && len > 0) submitPending = 0;
+        if (growingRecent && len > 0) submitPending = 0;
         setState('write');
       } else {
         setState('think');
       }
     } else if (now - lastBusyAt > IDLE_GRACE) {
-      const finished = episode && (episode.sawStop || episode.wrote);
+      const finished = episode.wrote && !episode.cancelled;
       episode = null;
+      resetGrowth();
+      finishedAt = now;
       if (finished) setState('impress');
       else if (currentState !== 'impress') setState('idle');
     }
@@ -695,26 +841,53 @@
     return false;
   }
 
+  function isStopButton(btn) {
+    if (!btn) return false;
+    if (btn.classList && btn.classList.contains('stop')) return true;
+    if (btn.matches && btn.matches('button[data-test-id*="stop"]')) return true;
+    if (btn.querySelector && btn.querySelector('.stop-icon, mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"], mat-icon[fonticon="stop_circle"], mat-icon[data-mat-icon-name="stop_circle"]')) {
+      return true;
+    }
+    const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '');
+    if (/stop|dừng|停止|중지|arrêter|detener/i.test(label)) return true;
+    if (btn.querySelectorAll) {
+      const icons = btn.querySelectorAll('mat-icon, .google-symbols, .material-symbols-outlined');
+      for (const ic of icons) {
+        const t = (ic.textContent || '').trim().toLowerCase();
+        if (t === 'stop' || t === 'stop_circle' || t === 'filled_stop') return true;
+      }
+    }
+    return false;
+  }
+
+  function isDisabledButton(btn) {
+    return !!(btn && (btn.disabled || btn.getAttribute('aria-disabled') === 'true'));
+  }
+
   function onClick(e) {
     const btn = e.target && e.target.closest && e.target.closest('button, [role="button"]');
-    if (!btn || host.contains(btn)) return;
-    if (btn.classList && btn.classList.contains('stop')) return;
+    if (!btn || host.contains(btn) || isDisabledButton(btn)) return;
+    if (isStopButton(btn) && nearInput(btn)) {
+      if (episode) episode.cancelled = true;
+      submitPending = 0;
+      resetGrowth();
+      writeStartedAt = -Infinity;
+      return;
+    }
     const label = (btn.getAttribute('aria-label') || btn.getAttribute('title') || '').toLowerCase();
+    if (/stop|dừng|hủy|cancel|mic|micro|voice|thoại|nói|ghi âm/i.test(label)) return;
     const testId = (btn.getAttribute('data-test-id') || '').toLowerCase();
     const isSend =
       (btn.classList && btn.classList.contains('send-button')) ||
-      !!(btn.closest && btn.closest('.send-button-container')) ||
       testId.includes('send') ||
       label.includes('send') || label.includes('gửi') || label.includes('submit') ||
       !!(btn.querySelector && btn.querySelector('mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], .send-icon')) ||
       hasSendLigature(btn);
-    if (isSend && !/stop|dừng|hủy|cancel/.test(label) && nearInput(btn)) markSubmit();
+    if (isSend && nearInput(btn)) markSubmit();
   }
 
   window.addEventListener('keydown', onKeyDown, true);
-  document.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('click', onClick, true);
-  document.addEventListener('click', onClick, true);
 
   /* ==========================================================================
      5. SETTINGS & INIT
@@ -724,7 +897,7 @@
   }
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local') return;
+    if (area !== 'local' || !isContextAlive()) return;
     let touched = false;
     for (const k of Object.keys(changes)) {
       if (k in DEFAULTS) {
@@ -735,29 +908,113 @@
     if (touched) applySettings();
   });
 
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!isContextAlive() || !msg || typeof msg !== 'object') return;
+    if (msg.type === 'GET_STATE') {
+      sendResponse({
+        state: currentState || 'idle',
+        enabled: !!settings.enabled,
+        showMascot: !!settings.showMascot
+      });
+      return;
+    }
+    if (msg.type === 'PREVIEW_STATE') {
+      const valid = ['idle', 'think', 'write', 'impress'];
+      if (!valid.includes(msg.state) || !isMascotActive()) {
+        sendResponse({ ok: false });
+        return;
+      }
+      clearTimeout(previewTimer);
+      previewUntil = performance.now() + 4500;
+      if (msg.state === currentState && msg.state !== 'idle') {
+        showGif(msg.state);
+      } else if (msg.state === 'idle' && currentState === 'idle') {
+        playNextLeisure();
+      } else {
+        setState(msg.state);
+      }
+      previewTimer = setTimeout(() => {
+        previewTimer = null;
+        previewUntil = 0;
+        if (!isContextAlive() || !isMascotActive()) return;
+        if (!episode && currentState !== 'idle') setState('idle');
+        evaluate();
+      }, 4500);
+      sendResponse({ ok: true, state: msg.state });
+    }
+  });
+
+  // Đánh giá lại ngay khung hình kế tiếp (~16ms) khi DOM thay đổi để bật write.gif tức thì
   let evalScheduled = false;
   function scheduleEvaluate() {
-    if (evalScheduled) return;
+    if (evalScheduled || !isContextAlive() || !isMascotActive() || document.hidden) return;
     evalScheduled = true;
-    setTimeout(() => {
+    const run = () => {
+      if (!evalScheduled) return;
       evalScheduled = false;
+      if (!isContextAlive()) { teardown(); return; }
       evaluate();
-    }, 80);
+    };
+    requestAnimationFrame(run);
+    setTimeout(run, 50); // dự phòng khi tab ở nền (rAF bị tạm dừng)
+  }
+
+  // Nạp & giải mã sẵn toàn bộ GIF để chuyển trạng thái không phải chờ tải file nặng (write.gif ~5.5MB)
+  const preloaded = [];
+  function preloadGifs() {
+    if (gifsPreloaded) return;
+    gifsPreloaded = true;
+    for (const key of ['think', 'write', 'impress', 'leisure1', 'leisure2']) {
+      const img = new Image();
+      img.src = GIFS[key];
+      if (img.decode) img.decode().catch(() => {});
+      preloaded.push(img);
+    }
+    getDuration('leisure1');
+    getDuration('leisure2');
+    getDuration('impress');
+  }
+
+  function onVisibilityChange() {
+    if (!isContextAlive()) { teardown(); return; }
+    if (document.hidden) pauseAnimations();
+    else resumeAnimations();
+  }
+
+  function teardown() {
+    if (destroyed) return;
+    destroyed = true;
+    clearInterval(pollTimer);
+    pollTimer = null;
+    pauseAnimations();
+    clearTimeout(previewTimer);
+    previewTimer = null;
+    if (obs) {
+      obs.disconnect();
+      obs = null;
+    }
+    window.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('click', onClick, true);
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   }
 
   function init(stored) {
+    if (!isContextAlive()) return;
     settings = { ...DEFAULTS, ...(stored || {}) };
     mount();
     applySettings();
-    setState('idle');
-    evaluate();
-    setInterval(() => {
+
+    pollTimer = setInterval(() => {
+      if (!isContextAlive()) { teardown(); return; }
+      if (!isMascotActive() || document.hidden) return;
       mount(); // Gemini là SPA, đảm bảo host không bị gỡ
       evaluate();
     }, 300);
 
     // Theo dõi DOM thời gian thực để bắt kịp ngay cả những câu trả lời cực nhanh
-    const obs = new MutationObserver((mutations) => {
+    obs = new MutationObserver((mutations) => {
+      if (!isMascotActive() || document.hidden) return;
       for (const m of mutations) {
         const t = m.target;
         const el = t && (t.nodeType === 1 ? t : t.parentElement);
@@ -772,10 +1029,7 @@
       obs.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
 
-    // Tính sẵn thời lượng GIF
-    getDuration('leisure1');
-    getDuration('leisure2');
-    getDuration('impress');
+    document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
   try {
