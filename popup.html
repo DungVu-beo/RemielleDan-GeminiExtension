@@ -10,7 +10,7 @@
     <img src="icons/icon48.png" alt="" class="logo">
     <div>
       <h2>Remielle</h2>
-      <span class="version" id="version">Gemini Companion v1.2.0</span>
+      <span class="version" id="version">Gemini Companion v1.3.0</span>
     </div>
     <label class="switch" title="Bật / tắt">
       <input type="checkbox" id="enabled">
@@ -36,6 +36,10 @@
       <div class="row">
         <span>🔒 Khóa vị trí</span>
         <label class="switch small"><input type="checkbox" id="lockPos"><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <span>👻 Tự mờ khi di chuột qua</span>
+        <label class="switch small"><input type="checkbox" id="autoFadeHover"><span class="slider"></span></label>
       </div>
 
       <div class="range">
@@ -78,8 +82,9 @@
     </div>
   </div>
 
-  <div class="footer">Nhấn: jelly • Kéo thả: di chuyển • Nhấp đúp: về chỗ cũ</div>
+  <div class="footer">Nhấn: jelly • Kéo: di chuyển • Nhấp đúp: chỗ cũ • Chuột phải: menu</div>
 
+  <script src="src/config.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

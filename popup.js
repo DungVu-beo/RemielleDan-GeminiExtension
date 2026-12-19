@@ -1,24 +1,7 @@
-const DEFAULTS = {
-  enabled: true,
-  showKiss: true,
-  showMascot: true,
-  lockPos: false,
-  kissSize: 200,
-  mascotSize: 170,
-  opacity: 100,
-  jellyLevel: 100,
-  kissPos: null,
-  mascotPos: null
-};
+const { DEFAULTS, STATE_LABELS, sanitizeSettings } = globalThis.Remielle.config;
 
-const STATE_LABELS = {
-  idle: 'Đang rảnh',
-  think: 'Đang suy nghĩ',
-  write: 'Đang viết',
-  impress: 'Vừa trả lời xong'
-};
-
-const toggles = ['enabled', 'showKiss', 'showMascot', 'lockPos'];
+const RANGE_SAVE_DEBOUNCE_MS = 70;
+const toggles = ['enabled', 'showKiss', 'showMascot', 'lockPos', 'autoFadeHover'];
 const ranges = { kissSize: 'px', mascotSize: 'px', opacity: '%', jellyLevel: '%' };
 
 const controlsEl = document.getElementById('controls');
@@ -26,6 +9,37 @@ const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const versionEl = document.getElementById('version');
 const legendItems = Array.from(document.querySelectorAll('.legend-item'));
+
+let currentSettings = { ...DEFAULTS };
+const rangeTimers = {};
+const pendingRangeValues = {};
+
+function flushRangeSave(id) {
+  if (id in rangeTimers) {
+    clearTimeout(rangeTimers[id]);
+    delete rangeTimers[id];
+  }
+  if (id in pendingRangeValues) {
+    const val = pendingRangeValues[id];
+    delete pendingRangeValues[id];
+    currentSettings[id] = val;
+    chrome.storage.local.set({ [id]: val });
+  }
+}
+
+function flushAllRangeSaves() {
+  Object.keys(ranges).forEach(flushRangeSave);
+}
+
+function cancelAllRangeSaves() {
+  Object.keys(rangeTimers).forEach((id) => {
+    clearTimeout(rangeTimers[id]);
+    delete rangeTimers[id];
+  });
+  Object.keys(pendingRangeValues).forEach((id) => {
+    delete pendingRangeValues[id];
+  });
+}
 
 try {
   const manifest = chrome.runtime.getManifest();
@@ -72,6 +86,7 @@ function renderSettings(s) {
     document.getElementById(id).checked = !!s[id];
   });
   Object.entries(ranges).forEach(([id, unit]) => {
+    if (id in pendingRangeValues) return;
     document.getElementById(id).value = s[id];
     document.getElementById(id + 'Val').textContent = s[id] + unit;
   });
@@ -106,12 +121,14 @@ function flashButton(btn, msg) {
   }, 1200);
 }
 
-chrome.storage.local.get(DEFAULTS, (s) => {
-  renderSettings(s);
+chrome.storage.local.get(DEFAULTS, (raw) => {
+  currentSettings = sanitizeSettings(raw);
+  renderSettings(currentSettings);
 
   toggles.forEach((id) => {
     const el = document.getElementById(id);
     el.addEventListener('change', () => {
+      currentSettings[id] = el.checked;
       if (id === 'enabled') syncControlsState(el.checked);
       chrome.storage.local.set({ [id]: el.checked }, () => {
         sendToActiveTab({ type: 'GET_STATE' }, updateStatusDisplay);
@@ -124,10 +141,40 @@ chrome.storage.local.get(DEFAULTS, (s) => {
     const out = document.getElementById(id + 'Val');
     el.addEventListener('input', () => {
       out.textContent = el.value + unit;
-      chrome.storage.local.set({ [id]: Number(el.value) });
+      pendingRangeValues[id] = Number(el.value);
+      clearTimeout(rangeTimers[id]);
+      rangeTimers[id] = setTimeout(() => flushRangeSave(id), RANGE_SAVE_DEBOUNCE_MS);
+    });
+    el.addEventListener('change', () => {
+      out.textContent = el.value + unit;
+      pendingRangeValues[id] = Number(el.value);
+      flushRangeSave(id);
     });
   });
 });
+
+function onStorageChanged(changes, area) {
+  if (area !== 'local' || !changes) return;
+  let touched = false;
+  const nextRaw = { ...currentSettings };
+  for (const k of Object.keys(changes)) {
+    if (k in DEFAULTS && !(k in pendingRangeValues)) {
+      nextRaw[k] = changes[k].newValue === undefined ? DEFAULTS[k] : changes[k].newValue;
+      touched = true;
+    }
+  }
+  if (touched) {
+    currentSettings = sanitizeSettings(nextRaw);
+    renderSettings(currentSettings);
+    sendToActiveTab({ type: 'GET_STATE' }, updateStatusDisplay);
+  }
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener(onStorageChanged);
+}
+
+window.addEventListener('pagehide', flushAllRangeSaves);
 
 sendToActiveTab({ type: 'GET_STATE' }, updateStatusDisplay);
 
@@ -148,8 +195,10 @@ document.getElementById('resetPos').addEventListener('click', (e) => {
 });
 
 document.getElementById('resetAll').addEventListener('click', (e) => {
+  cancelAllRangeSaves();
+  currentSettings = { ...DEFAULTS };
   chrome.storage.local.set(DEFAULTS, () => {
-    renderSettings(DEFAULTS);
+    renderSettings(currentSettings);
     sendToActiveTab({ type: 'GET_STATE' }, updateStatusDisplay);
   });
   flashButton(e.currentTarget, 'Đã đặt lại ✓');
